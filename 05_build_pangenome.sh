@@ -1,62 +1,39 @@
 #!/bin/bash
 #SBATCH --job-name=build_pangenome
-#SBATCH --account=pawsey1276
-#SBATCH --partition=work
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=32
-#SBATCH --mem=230G
-#SBATCH --time=24:00:00
 #SBATCH --output=logs/build_pangenome_%j.out
 #SBATCH --error=logs/build_pangenome_%j.err
-
-###############################################################################
-# PHASE 5: Build pangenome variation graph with vg
 #
-# Uses vg autoindex to construct the graph and all indexes needed for
-# mapping with vg giraffe in a single step.
-#
-# INPUT:
-#   - Merged VCF: merged_vcf/all_samples_merged.vcf.gz
-#   - Reference:  reference/GRCh38_no_alt.fa
-#
-# OUTPUT:
-#   - /scratch/pawsey1276/cdoamaral/KT-pangenome/pangenome/kt_pangenome.giraffe.gbz
-#   - /scratch/pawsey1276/cdoamaral/KT-pangenome/pangenome/kt_pangenome.dist
-#   - /scratch/pawsey1276/cdoamaral/KT-pangenome/pangenome/kt_pangenome.min
-#
+# Submit via:  bash submit.sh build
 ###############################################################################
 
 set -euo pipefail
 
-# ============================================================================
-# PATHS
-# ============================================================================
-WORK_DIR="/scratch/pawsey1276/cdoamaral/KT-pangenome"
-REF_FASTA="${WORK_DIR}/reference/GRCh38_no_alt.fa"
-MERGED_VCF="${WORK_DIR}/merged_vcf/all_samples_merged.vcf.gz"
-PANGENOME_DIR="${WORK_DIR}/pangenome"
-PREFIX="${PANGENOME_DIR}/kt_pangenome"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/config.sh"
 
-# vg autoindex needs a temp directory with lots of space
-TEMP_DIR="${WORK_DIR}/pangenome/tmp"
-
+MERGED_VCF="${MERGE_DIR}/all_samples_merged.vcf.gz"
+TEMP_DIR="${PANGENOME_DIR}/tmp"
 mkdir -p "${PANGENOME_DIR}" "${TEMP_DIR}"
 
 # ============================================================================
 # LOAD MODULES
 # ============================================================================
-module use /software/projects/pawsey1276/modulefiles
-module load vg/1.72.0
-module load samtools/1.15--h3843a85_0
-module load bcftools/1.15--haf5b3da_0
+[ -n "${MODULE_USE_PATH}" ]  && module use "${MODULE_USE_PATH}"
+[ -n "${MODULE_VG}" ]        && module load "${MODULE_VG}"        2>/dev/null || true
+[ -n "${MODULE_SAMTOOLS}" ]  && module load "${MODULE_SAMTOOLS}"  2>/dev/null || true
+[ -n "${MODULE_BCFTOOLS}" ]  && module load "${MODULE_BCFTOOLS}"  2>/dev/null || true
+
+CPUS="${SLURM_CPUS_PER_TASK:-${BUILD_CPUS}}"
 
 echo "======================================================================"
 echo "PHASE 5: Build Pangenome"
 echo "======================================================================"
+echo "Project:   ${PROJECT_NAME}"
 echo "Reference: ${REF_FASTA}"
 echo "VCF:       ${MERGED_VCF}"
-echo "Output:    ${PREFIX}.*"
-echo "Threads:   ${SLURM_CPUS_PER_TASK}"
+echo "Output:    ${PANGENOME_PREFIX}.*"
+echo "Threads:   ${CPUS}"
 echo "Start:     $(date)"
 echo ""
 
@@ -69,94 +46,66 @@ for f in "${REF_FASTA}" "${MERGED_VCF}" "${MERGED_VCF}.tbi"; do
         exit 1
     fi
 done
-
 echo ">>> Input checks passed"
 echo ""
 
 # ============================================================================
-# BUILD PANGENOME WITH VG AUTOINDEX
+# BUILD
 # ============================================================================
-# vg autoindex --workflow giraffe builds:
-#   - .giraffe.gbz  : the GBZ graph (compressed graph + haplotypes)
-#   - .dist          : distance index (for clustering seeds)
-#   - .min           : minimizer index (for fast seed finding)
-#
-# These three files are everything needed for vg giraffe mapping.
-#
-# --tmp-dir    : temp space for intermediate files (can be very large)
-# --threads    : parallelism
-# ============================================================================
-
 echo ">>> Running vg autoindex (this may take many hours)..."
-echo ">>> Building giraffe workflow indexes..."
 echo ""
 
 vg autoindex \
     --workflow giraffe \
     --ref-fasta "${REF_FASTA}" \
-    --vcf "${MERGED_VCF}" \
-    --prefix "${PREFIX}" \
-    --tmp-dir "${TEMP_DIR}" \
-    --threads "${SLURM_CPUS_PER_TASK}"
+    --vcf       "${MERGED_VCF}" \
+    --prefix    "${PANGENOME_PREFIX}" \
+    --tmp-dir   "${TEMP_DIR}" \
+    --threads   "${CPUS}"
 
 echo ""
 echo ">>> vg autoindex complete"
 
 # ============================================================================
-# VERIFY OUTPUTS
+# VERIFY
 # ============================================================================
 echo ""
 echo ">>> Checking outputs..."
-
-EXPECTED_FILES=("${PREFIX}.giraffe.gbz" "${PREFIX}.dist" "${PREFIX}.min")
+EXPECTED=("${PANGENOME_PREFIX}.giraffe.gbz" "${PANGENOME_PREFIX}.dist" "${PANGENOME_PREFIX}.min")
 ALL_OK=true
-
-for f in "${EXPECTED_FILES[@]}"; do
+for f in "${EXPECTED[@]}"; do
     if [ -f "$f" ]; then
-        echo "  ✓ $(basename $f) ($(du -h "$f" | cut -f1))"
+        echo "    ✓ $(basename $f) ($(du -h "$f" | cut -f1))"
     else
-        echo "  ✗ $(basename $f) MISSING"
+        echo "    ✗ $(basename $f) MISSING"
         ALL_OK=false
     fi
 done
 
-# ============================================================================
-# GRAPH STATS
-# ============================================================================
 if [ "$ALL_OK" = true ]; then
     echo ""
     echo ">>> Pangenome graph stats:"
-    vg stats -z "${PREFIX}.giraffe.gbz"
-
+    vg stats -z "${PANGENOME_PREFIX}.giraffe.gbz"
     echo ""
     echo ">>> Format check:"
-    vg stats -F "${PREFIX}.giraffe.gbz"
+    vg stats -F "${PANGENOME_PREFIX}.giraffe.gbz"
 fi
 
-# ============================================================================
-# CLEANUP TEMP
-# ============================================================================
 echo ""
 echo ">>> Cleaning up temp directory..."
 rm -rf "${TEMP_DIR}"
 
-# ============================================================================
-# SUMMARY
-# ============================================================================
 echo ""
 echo "======================================================================"
 echo "PHASE 5 COMPLETE — $(date)"
 echo "======================================================================"
 echo ""
 echo "PANGENOME FILES:"
-for f in "${EXPECTED_FILES[@]}"; do
-    [ -f "$f" ] && echo "  $f ($(du -h "$f" | cut -f1))"
+for f in "${EXPECTED[@]}"; do
+    [ -f "$f" ] && echo "    $f ($(du -h "$f" | cut -f1))"
 done
 echo ""
-echo "TO MAP READS WITH GIRAFFE:"
-echo "  vg giraffe -Z ${PREFIX}.giraffe.gbz -f reads.fastq.gz -o BAM > aligned.bam"
-echo ""
-echo "TO VIEW GRAPH STATS:"
-echo "  vg stats -z ${PREFIX}.giraffe.gbz"
+echo "MAP READS WITH GIRAFFE:"
+echo "    vg giraffe -Z ${PANGENOME_PREFIX}.giraffe.gbz -f reads.fastq.gz -o BAM > aligned.bam"
 echo ""
 echo "======================================================================"

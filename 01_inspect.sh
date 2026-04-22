@@ -1,169 +1,153 @@
 #!/bin/bash
 ###############################################################################
-# STEP 1: Quick inspect — confirm ONT + download reference
+# STEP 1: Inspect FASTQ inputs and set up reference
 #
-# Run interactively:
-#   salloc --account=pawsey1276 --partition=work --cpus-per-task=4 --mem=16G --time=01:00:00
+# Run interactively (adjust salloc flags for your site):
+#   salloc --account=${SLURM_ACCOUNT} --partition=${SLURM_PARTITION} \
+#          --cpus-per-task=4 --mem=16G --time=01:00:00
 #   bash 01_inspect.sh
 #
-# INPUT (read-only):
-#   /scratch/pawsey1276/Projects/1457s2_KT_FASTQ/
-#
-# OUTPUT (all new files go here):
-#   /scratch/pawsey1276/cdoamaral/KT-pangenome/
-#
+# Reads config.sh for all paths / patterns. Edit config.sh first.
 ###############################################################################
 
 set -euo pipefail
 
-# ============================================================================
-# PATHS
-# ============================================================================
-# INPUT — read only, never modified
-FASTQ_DIR="/scratch/pawsey1276/Projects/1457s2_KT_FASTQ"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/config.sh"
 
-# OUTPUT — everything new goes here
-WORK_DIR="/scratch/pawsey1276/cdoamaral/KT-pangenome"
-REF_DIR="${WORK_DIR}/reference"
-QC_DIR="${WORK_DIR}/qc"
-
-mkdir -p "${REF_DIR}" "${QC_DIR}"
+mkdir -p "${REF_DIR}" "${QC_DIR}" "${LOG_DIR}"
 
 echo "======================================================================"
-echo "PANGENOME PIPELINE — Step 1: Inspect & Setup"
+echo "PIPELINE — Step 1: Inspect & Setup"
 echo "======================================================================"
-echo "Input FASTQ dir (read-only): ${FASTQ_DIR}"
-echo "Working directory:           ${WORK_DIR}"
-echo "Date: $(date)"
+echo "Project:        ${PROJECT_NAME}"
+echo "FASTQ dir:      ${FASTQ_DIR}  (read-only)"
+echo "Working dir:    ${WORK_DIR}"
+echo "Sample glob:    ${SAMPLE_GLOB}"
+echo "Platform:       ${PLATFORM}"
+echo "Date:           $(date)"
 echo ""
 
 # ============================================================================
-# 1. DOWNLOAD GRCh38 REFERENCE
+# 1. DOWNLOAD / VERIFY REFERENCE
 # ============================================================================
-REF_FASTA="${REF_DIR}/GRCh38_no_alt.fa"
-
 if [ ! -f "${REF_FASTA}" ]; then
-    echo ">>> Downloading GRCh38 no-alt analysis set..."
+    if [ -z "${REF_URL}" ]; then
+        echo "ERROR: Reference not found at ${REF_FASTA} and REF_URL is empty."
+        echo "Either provide the reference yourself or set REF_URL in config.sh."
+        exit 1
+    fi
+    echo ">>> Downloading reference..."
     cd "${REF_DIR}"
-    wget -q --show-progress \
-        "https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/001/405/GCA_000001405.15_GRCh38/seqs_for_alignment_pipelines.ucsc_ids/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz" \
-        -O GRCh38_no_alt.fa.gz
+    TMP_NAME="reference.download"
+    wget -q --show-progress "${REF_URL}" -O "${TMP_NAME}"
 
-    echo ">>> Decompressing..."
-    gunzip GRCh38_no_alt.fa.gz
+    # Decompress if gzipped
+    if file "${TMP_NAME}" | grep -q gzip; then
+        echo ">>> Decompressing..."
+        mv "${TMP_NAME}" "${TMP_NAME}.gz"
+        gunzip "${TMP_NAME}.gz"
+    fi
+    mv "${TMP_NAME}" "${REF_FASTA}"
 
     echo ">>> Indexing with samtools faidx..."
+    [ -n "${MODULE_SAMTOOLS}" ] && module load "${MODULE_SAMTOOLS}" 2>/dev/null || true
     samtools faidx "${REF_FASTA}"
-
     echo ">>> Reference ready: ${REF_FASTA}"
 else
     echo ">>> Reference already exists: ${REF_FASTA}"
+    if [ ! -f "${REF_FASTA}.fai" ]; then
+        echo ">>> Index missing — building..."
+        [ -n "${MODULE_SAMTOOLS}" ] && module load "${MODULE_SAMTOOLS}" 2>/dev/null || true
+        samtools faidx "${REF_FASTA}"
+    fi
 fi
 
 # ============================================================================
-# 2. INSPECT 5 RANDOM SAMPLES
+# 2. DISCOVER SAMPLES
 # ============================================================================
 echo ""
 echo "======================================================================"
-echo "INSPECTING 5 RANDOM SAMPLES"
+echo "DISCOVERING SAMPLES"
+echo "======================================================================"
+
+# Use find so SAMPLE_GLOB is interpreted consistently
+mapfile -t ALL_FASTQ < <(find "${FASTQ_DIR}" -maxdepth 1 -type f -name "${SAMPLE_GLOB}" | sort)
+TOTAL_SAMPLES=${#ALL_FASTQ[@]}
+
+if [ "${TOTAL_SAMPLES}" -eq 0 ]; then
+    echo "ERROR: No files matching '${SAMPLE_GLOB}' found in ${FASTQ_DIR}"
+    exit 1
+fi
+
+echo "Found ${TOTAL_SAMPLES} files matching '${SAMPLE_GLOB}'"
+echo ""
+echo "Example sample IDs (first 3):"
+for fq in "${ALL_FASTQ[@]:0:3}"; do
+    SID=$(derive_sample_id "${fq}")
+    echo "  ${fq}  ->  ${SID}"
+done
+echo ""
+
+# ============================================================================
+# 3. INSPECT UP TO 5 RANDOM SAMPLES
+# ============================================================================
+echo "======================================================================"
+echo "INSPECTING UP TO 5 RANDOM SAMPLES"
 echo "======================================================================"
 
 REPORT="${QC_DIR}/platform_check.txt"
-TOTAL_SAMPLES=$(ls "${FASTQ_DIR}"/KT-*_DNA_FASTQ.fastq.gz 2>/dev/null | wc -l)
+NUM_INSPECT=$(( TOTAL_SAMPLES < 5 ? TOTAL_SAMPLES : 5 ))
 
 {
     echo "=== Read Inspection Report ==="
     echo "Date: $(date)"
     echo "Total FASTQ files: ${TOTAL_SAMPLES}"
-    echo "Total size: $(du -sh ${FASTQ_DIR} | cut -f1)"
+    echo "Total size: $(du -sh "${FASTQ_DIR}" | cut -f1)"
+    echo "Glob pattern: ${SAMPLE_GLOB}"
     echo ""
 } > "${REPORT}"
 
-# Pick 5 random samples
-SAMPLES=($(ls "${FASTQ_DIR}"/KT-*_DNA_FASTQ.fastq.gz | shuf -n 5))
+# Shuffle and pick NUM_INSPECT
+SAMPLES=($(printf '%s\n' "${ALL_FASTQ[@]}" | shuf -n "${NUM_INSPECT}"))
 
 for fq in "${SAMPLES[@]}"; do
     BASENAME=$(basename "$fq")
     FILESIZE=$(du -h "$fq" | cut -f1)
-
+    SID=$(derive_sample_id "${fq}")
     {
-        echo "--- ${BASENAME} (${FILESIZE}) ---"
+        echo "--- ${BASENAME} (${FILESIZE})  [sample_id=${SID}] ---"
         echo ""
     } | tee -a "${REPORT}"
 
-    # Read length stats from first 1000 reads
     echo "  Read length stats (first 1000 reads):" | tee -a "${REPORT}"
     zcat "$fq" 2>/dev/null | head -n 4000 | awk 'NR%4==2 {print length($0)}' | \
         sort -n | awk '
-        BEGIN {n=0; sum=0}
-        {a[n++]=$1; sum+=$1}
-        END {
-            if(n>0) {
-                printf "    Count:  %d reads\n", n
-                printf "    Min:    %d bp\n", a[0]
-                printf "    Max:    %d bp\n", a[n-1]
-                printf "    Mean:   %.0f bp\n", sum/n
-                printf "    Median: %d bp\n", a[int(n/2)]
-                printf "\n"
-                if(a[int(n/2)] > 500 && a[n-1] > 5000)
-                    print "    >>> VERDICT: ONT (long, variable-length reads)"
-                else if(a[0]==a[n-1])
-                    print "    >>> VERDICT: ILLUMINA (fixed-length reads)"
-                else if(a[int(n/2)] > 200 && a[int(n/2)] < 800)
-                    print "    >>> VERDICT: POSSIBLY ONT (shorter reads) or AMPLICON"
-                else
-                    print "    >>> VERDICT: UNCLEAR — inspect manually"
-            }
-        }' | tee -a "${REPORT}"
+            BEGIN {n=0; sum=0}
+            {a[n++]=$1; sum+=$1}
+            END {
+                if(n>0) {
+                    printf "    Count:  %d reads\n", n
+                    printf "    Min:    %d bp\n", a[0]
+                    printf "    Max:    %d bp\n", a[n-1]
+                    printf "    Mean:   %.0f bp\n", sum/n
+                    printf "    Median: %d bp\n", a[int(n/2)]
+                    printf "\n"
+                    if(a[int(n/2)] > 500 && a[n-1] > 5000)
+                        print "    >>> VERDICT: long-read (ONT or PacBio)"
+                    else if(a[0]==a[n-1])
+                        print "    >>> VERDICT: fixed-length (ILLUMINA?)"
+                    else
+                        print "    >>> VERDICT: mixed / inspect manually"
+                }
+            }' | tee -a "${REPORT}"
 
-    # First read header (ONT headers often contain runid, ch, start_time)
     echo "" | tee -a "${REPORT}"
     echo "  First read header:" | tee -a "${REPORT}"
     zcat "$fq" 2>/dev/null | head -n 1 | tee -a "${REPORT}"
     echo "" | tee -a "${REPORT}"
     echo "" | tee -a "${REPORT}"
 done
-
-# ============================================================================
-# 3. ALSO CHECK THE EXISTING VCF
-# ============================================================================
-echo "======================================================================"
-echo "CHECKING EXISTING VCF"
-echo "======================================================================"
-
-VCF="/scratch/pawsey1276/Projects/GRCh38_1000G_MAF0.01_GeneFiltered_NoChr.vcf"
-
-if [ -f "${VCF}" ]; then
-    {
-        echo "=== VCF Inspection ==="
-        echo "File: ${VCF}"
-        echo "Size: $(du -h "${VCF}" | cut -f1)"
-        echo ""
-        echo "First 5 header lines:"
-    } | tee -a "${REPORT}"
-    grep "^#" "${VCF}" | head -n 5 | tee -a "${REPORT}"
-
-    echo "" | tee -a "${REPORT}"
-    echo "First 3 data lines (showing CHROM, POS, REF, ALT):" | tee -a "${REPORT}"
-    grep -v "^#" "${VCF}" | head -n 3 | awk '{print "  "$1, $2, $4, $5}' | tee -a "${REPORT}"
-
-    echo "" | tee -a "${REPORT}"
-    echo "Chromosome naming convention:" | tee -a "${REPORT}"
-    grep -v "^#" "${VCF}" | head -n 1 | awk '{
-        if($1 ~ /^chr/) print "  Uses chr prefix (chr1, chr2, ...)"
-        else print "  No chr prefix (1, 2, ...)"
-    }' | tee -a "${REPORT}"
-
-    echo "" | tee -a "${REPORT}"
-    echo "Number of variants:" | tee -a "${REPORT}"
-    echo "  $(grep -cv "^#" "${VCF}") variants" | tee -a "${REPORT}"
-
-    echo "" | tee -a "${REPORT}"
-    echo "Number of samples in VCF:" | tee -a "${REPORT}"
-    grep "^#CHROM" "${VCF}" | awk '{print "  " NF-9 " samples"}' | tee -a "${REPORT}"
-else
-    echo "WARNING: VCF not found at ${VCF}" | tee -a "${REPORT}"
-fi
 
 # ============================================================================
 # SUMMARY
@@ -175,8 +159,8 @@ echo "======================================================================"
 echo ""
 echo "Full report: ${REPORT}"
 echo ""
-echo "Check the output above, then:"
-echo "  - If ONT confirmed → proceed to Phase 2 (alignment with minimap2)"
-echo "  - If Illumina → let me know, pipeline tools will change"
-echo "  - Note the VCF chromosome naming — we'll need to harmonise with the reference"
+echo "NEXT:"
+echo "  1. Check the inspection report matches your expected platform (${PLATFORM})"
+echo "  2. Run: bash 02_prep.sh      # generates sample_list.txt"
+echo "  3. Then: sbatch 02_align.sh"
 echo "======================================================================"
