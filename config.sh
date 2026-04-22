@@ -1,94 +1,155 @@
 #!/bin/bash
 ###############################################################################
-# submit.sh — thin wrapper that sbatch-submits the pipeline steps using
-# account / partition / resources / array size taken from config.sh.
+# Pangenome pipeline — shared configuration
 #
-# Usage:
-#   bash submit.sh align
-#   bash submit.sh variant_call
-#   bash submit.sh merge_vcfs
-#   bash submit.sh build
-#   bash submit.sh all          # submits the full chain with dependencies
+# Every pipeline script sources this file. Edit values here for your cohort.
+# Do not run this file directly.
 ###############################################################################
 
-set -euo pipefail
+# ============================================================================
+# PROJECT / PATHS
+# ============================================================================
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "${SCRIPT_DIR}/config.sh"
+# Short name used as prefix for output files (e.g. pangenome filename).
+# Use letters, numbers, underscores only.
+PROJECT_NAME="my_pangenome"
 
-cd "${SCRIPT_DIR}"
+# Directory containing input FASTQ files (read-only — pipeline never writes here).
+FASTQ_DIR="/path/to/fastq_dir"
 
-if [ ! -f "${SAMPLE_LIST}" ]; then
-    echo "ERROR: ${SAMPLE_LIST} not found. Run: bash 02_prep.sh"
-    exit 1
-fi
-N=$(wc -l < "${SAMPLE_LIST}")
+# Working directory — ALL output goes here. Must be writable.
+WORK_DIR="/path/to/work_dir"
 
-submit_align() {
-    local dep_flag="${1:-}"
-    sbatch ${dep_flag} \
-        --account="${SLURM_ACCOUNT}" \
-        --partition="${SLURM_PARTITION}" \
-        --cpus-per-task="${ALIGN_CPUS}" \
-        --mem="${ALIGN_MEM}" \
-        --time="${ALIGN_TIME}" \
-        --array="1-${N}%${SLURM_MAX_CONCURRENT}" \
-        02_align.sh
+# ============================================================================
+# SAMPLE DISCOVERY
+# ============================================================================
+#
+# The pipeline auto-discovers samples in FASTQ_DIR using SAMPLE_GLOB, then
+# extracts the sample ID from each filename using SAMPLE_ID_REGEX.
+#
+# Examples:
+#
+#   Filenames like: SAMPLE123_DNA_FASTQ.fastq.gz
+#     SAMPLE_GLOB="*_DNA_FASTQ.fastq.gz"
+#     SAMPLE_ID_REGEX='s/_DNA_FASTQ\.fastq\.gz$//'
+#
+#   Filenames like: patient_A01.fastq.gz
+#     SAMPLE_GLOB="*.fastq.gz"
+#     SAMPLE_ID_REGEX='s/\.fastq\.gz$//'
+#
+#   Filenames like: HG00123.ont.fq.gz
+#     SAMPLE_GLOB="*.ont.fq.gz"
+#     SAMPLE_ID_REGEX='s/\.ont\.fq\.gz$//'
+#
+# SAMPLE_ID_REGEX is a sed expression applied to the BASENAME of each file.
+# ============================================================================
+
+SAMPLE_GLOB="*.fastq.gz"
+SAMPLE_ID_REGEX='s/\.fastq\.gz$//'
+
+# ============================================================================
+# REFERENCE
+# ============================================================================
+
+# URL to download the reference from (only used by 01_inspect.sh if REF_FASTA
+# doesn't already exist). Leave empty if you'll provide the reference yourself.
+REF_URL="https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/001/405/GCA_000001405.15_GRCh38/seqs_for_alignment_pipelines.ucsc_ids/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz"
+
+# Final path of the (uncompressed, indexed) reference FASTA.
+REF_FASTA="${WORK_DIR}/reference/reference.fa"
+
+# Approximate genome size in bp — used for coverage estimate only.
+GENOME_SIZE=3100000000
+
+# ============================================================================
+# SEQUENCING PLATFORM
+# ============================================================================
+#
+# Controls minimap2 preset, read-group PL tag, and Clair3 platform.
+# Supported values:
+#   "ont"       -> minimap2 -x map-ont,  Clair3 --platform=ont
+#   "hifi"      -> minimap2 -x map-hifi, Clair3 --platform=hifi
+#   "pb"        -> minimap2 -x map-pb,   Clair3 --platform=pb (CLR)
+# ============================================================================
+
+PLATFORM="ont"
+
+# Clair3 model path (inside the container). Common values:
+#   ONT R10.4.1:  /opt/models/ont
+#   ONT R9.4.1:   /opt/models/ont_r9
+#   PacBio HiFi:  /opt/models/hifi_revio  (check your container)
+CLAIR3_MODEL="/opt/models/ont"
+
+# ============================================================================
+# TOOLS
+# ============================================================================
+
+# minimap2: leave empty to use system PATH, or set to a directory containing
+# the minimap2 binary to prepend to PATH.
+MINIMAP2_BIN_DIR=""
+
+# Module strings (set empty string "" to skip a module load).
+MODULE_SAMTOOLS="samtools"
+MODULE_BCFTOOLS="bcftools"
+MODULE_SINGULARITY="singularity"
+MODULE_VG="vg"
+
+# Extra 'module use' path (e.g. for custom modulefiles). Leave empty to skip.
+MODULE_USE_PATH=""
+
+# Clair3 container: path where the .sif will be stored / is expected.
+CLAIR3_SIF="${WORK_DIR}/tools/containers/clair3_latest.sif"
+# Docker image to pull from if the .sif doesn't exist.
+CLAIR3_DOCKER_IMAGE="docker://hkubal/clair3:latest"
+
+# ============================================================================
+# SLURM
+# ============================================================================
+
+SLURM_ACCOUNT="your_account"
+SLURM_PARTITION="work"
+
+# Max concurrent array tasks (the "%N" in --array=1-N%M).
+SLURM_MAX_CONCURRENT=20
+
+# Per-phase resource requests
+ALIGN_CPUS=16
+ALIGN_MEM="64G"
+ALIGN_TIME="12:00:00"
+
+CLAIR3_CPUS=16
+CLAIR3_MEM="64G"
+CLAIR3_TIME="12:00:00"
+
+MERGE_CPUS=16
+MERGE_MEM="128G"
+MERGE_TIME="24:00:00"
+
+BUILD_CPUS=32
+BUILD_MEM="230G"
+BUILD_TIME="24:00:00"
+
+# ============================================================================
+# DERIVED PATHS (do not normally edit)
+# ============================================================================
+
+REF_DIR="${WORK_DIR}/reference"
+QC_DIR="${WORK_DIR}/qc"
+ALIGN_DIR="${WORK_DIR}/alignments"
+STATS_DIR="${ALIGN_DIR}/stats"
+VCALL_DIR="${WORK_DIR}/variant_calls"
+MERGE_DIR="${WORK_DIR}/merged_vcf"
+FILTERED_DIR="${MERGE_DIR}/filtered_per_sample"
+PANGENOME_DIR="${WORK_DIR}/pangenome"
+LOG_DIR="${WORK_DIR}/logs"
+SAMPLE_LIST="${WORK_DIR}/sample_list.txt"
+PANGENOME_PREFIX="${PANGENOME_DIR}/${PROJECT_NAME}"
+
+# ============================================================================
+# HELPER: derive sample ID from a FASTQ file path
+# ============================================================================
+derive_sample_id() {
+    # $1 = full path to fastq
+    basename "$1" | sed -E "${SAMPLE_ID_REGEX}"
 }
-
-submit_variant_call() {
-    local dep_flag="${1:-}"
-    sbatch ${dep_flag} \
-        --account="${SLURM_ACCOUNT}" \
-        --partition="${SLURM_PARTITION}" \
-        --cpus-per-task="${CLAIR3_CPUS}" \
-        --mem="${CLAIR3_MEM}" \
-        --time="${CLAIR3_TIME}" \
-        --array="1-${N}%${SLURM_MAX_CONCURRENT}" \
-        03_variant_call.sh
-}
-
-submit_merge() {
-    local dep_flag="${1:-}"
-    sbatch ${dep_flag} \
-        --account="${SLURM_ACCOUNT}" \
-        --partition="${SLURM_PARTITION}" \
-        --cpus-per-task="${MERGE_CPUS}" \
-        --mem="${MERGE_MEM}" \
-        --time="${MERGE_TIME}" \
-        04_merge_vcfs.sh
-}
-
-submit_build() {
-    local dep_flag="${1:-}"
-    sbatch ${dep_flag} \
-        --account="${SLURM_ACCOUNT}" \
-        --partition="${SLURM_PARTITION}" \
-        --cpus-per-task="${BUILD_CPUS}" \
-        --mem="${BUILD_MEM}" \
-        --time="${BUILD_TIME}" \
-        05_build_pangenome.sh
-}
-
-STEP="${1:-}"
-case "${STEP}" in
-    align)        submit_align ;;
-    variant_call) submit_variant_call ;;
-    merge_vcfs)   submit_merge ;;
-    build)        submit_build ;;
-    all)
-        echo ">>> Submitting full pipeline with dependencies (${N} samples)..."
-        J1=$(submit_align | awk '{print $NF}')
-        echo "    align:        ${J1}"
-        J2=$(submit_variant_call "--dependency=afterok:${J1}" | awk '{print $NF}')
-        echo "    variant_call: ${J2} (after ${J1})"
-        J3=$(submit_merge        "--dependency=afterok:${J2}" | awk '{print $NF}')
-        echo "    merge_vcfs:   ${J3} (after ${J2})"
-        J4=$(submit_build        "--dependency=afterok:${J3}" | awk '{print $NF}')
-        echo "    build:        ${J4} (after ${J3})"
-        ;;
-    *)
-        echo "Usage: bash submit.sh {align|variant_call|merge_vcfs|build|all}"
-        exit 1
-        ;;
-esac
+export -f derive_sample_id
